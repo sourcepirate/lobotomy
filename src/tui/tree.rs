@@ -1,7 +1,8 @@
 //! Flattened layer tree: groups with collapse state and a cursor.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use crate::model::arch::ArchGraph;
 use crate::model::{group_by_layer, relative_label, ModelIndex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +17,9 @@ pub struct Row {
     pub group: String,
     pub name: String,
     pub label: String,
+    pub shape: String,
+    pub dtype: String,
+    pub summary: Option<String>,
     pub count: usize,
     pub dirty: usize,
     pub expanded: bool,
@@ -46,13 +50,28 @@ impl TreeView {
         }
     }
 
-    pub fn rebuild(&mut self, index: &ModelIndex, dirty: &dyn Fn(&str) -> bool) {
+    pub fn rebuild(&mut self, index: &ModelIndex, arch: &ArchGraph, dirty: &dyn Fn(&str) -> bool) {
         let filter = self.filter.to_lowercase();
         let names: Vec<String> = index
             .names()
             .into_iter()
             .filter(|n| filter.is_empty() || n.to_lowercase().contains(&filter))
             .collect();
+
+        let mut summaries: HashMap<&str, String> = HashMap::new();
+        for block in &arch.blocks {
+            summaries.insert(block.group.as_str(), block.summary());
+        }
+        if let Some(stage) = &arch.embed {
+            summaries.insert(stage.group.as_str(), stage.summary());
+        }
+        if let Some(stage) = &arch.final_norm {
+            summaries.insert(stage.group.as_str(), stage.summary());
+        }
+        if let Some(stage) = &arch.head {
+            summaries.insert(stage.group.as_str(), stage.summary());
+        }
+
         let mut rows = Vec::new();
         for (group, members) in group_by_layer(&names) {
             // A filter should reveal matching leaves even if their group was
@@ -64,6 +83,9 @@ impl TreeView {
                 group: group.clone(),
                 name: group.clone(),
                 label: group.clone(),
+                shape: String::new(),
+                dtype: String::new(),
+                summary: summaries.get(group.as_str()).cloned(),
                 count: members.len(),
                 dirty: dirty_count,
                 expanded,
@@ -75,11 +97,10 @@ impl TreeView {
                         rows.push(Row {
                             kind: RowKind::Tensor,
                             group: group.clone(),
-                            label: format!(
-                                "{} [{}]",
-                                relative_label(&group, &name),
-                                meta.shape_str()
-                            ),
+                            label: relative_label(&group, &name),
+                            shape: meta.shape_str(),
+                            dtype: meta.dtype.as_str().to_string(),
+                            summary: None,
                             name,
                             count: 0,
                             dirty: usize::from(is_dirty),

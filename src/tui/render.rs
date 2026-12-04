@@ -5,20 +5,23 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table, Widget};
 use ratatui::Frame;
+use unicode_width::UnicodeWidthStr;
 
 use crate::edit::short;
+use crate::model::arch::fmt_params;
 use crate::model::stats::{flatten2d, heatmap, sparkline};
 
+use super::layers::{LayerRow, SortBy};
 use super::tree::RowKind;
 use super::widgets::{HeatmapWidget, HistogramWidget, TabBar};
-use super::{App, Mode, Tab, CELL_COLS, PAGE};
+use super::{graph, App, Mode, Tab, CELL_COLS, PAGE};
 
-const ACCENT: Color = Color::Rgb(120, 190, 255);
-const ACCENT_BG: Color = Color::Rgb(24, 40, 58);
-const DIRTY: Color = Color::Rgb(255, 200, 90);
-const ERR: Color = Color::Rgb(255, 120, 120);
-const OK: Color = Color::Rgb(140, 230, 160);
-const DIM: Color = Color::Rgb(120, 120, 130);
+pub(crate) const ACCENT: Color = Color::Rgb(120, 190, 255);
+pub(crate) const ACCENT_BG: Color = Color::Rgb(24, 40, 58);
+pub(crate) const DIRTY: Color = Color::Rgb(255, 200, 90);
+pub(crate) const ERR: Color = Color::Rgb(255, 120, 120);
+pub(crate) const OK: Color = Color::Rgb(140, 230, 160);
+pub(crate) const DIM: Color = Color::Rgb(120, 120, 130);
 
 impl App {
     pub fn render(&mut self, frame: &mut Frame) {
@@ -101,13 +104,20 @@ impl App {
             );
             return;
         }
-        let tree_width = (area.width / 3)
-            .clamp(24, 42)
-            .min(area.width.saturating_sub(24));
-        let cols =
-            Layout::horizontal([Constraint::Length(tree_width), Constraint::Fill(1)]).split(area);
-        self.render_tree(frame, cols[0]);
-        self.render_detail(frame, cols[1]);
+        match self.tab {
+            Tab::Layers => self.render_layers_tab(frame, area),
+            Tab::Graph => self.render_graph_tab(frame, area),
+            _ => {
+                let tree_width = (area.width * 2 / 5)
+                    .clamp(36, 64)
+                    .min(area.width.saturating_sub(28));
+                let cols =
+                    Layout::horizontal([Constraint::Length(tree_width), Constraint::Fill(1)])
+                        .split(area);
+                self.render_tree(frame, cols[0]);
+                self.render_detail(frame, cols[1]);
+            }
+        }
     }
 
     fn render_tree(&mut self, frame: &mut Frame, area: Rect) {
@@ -166,11 +176,26 @@ impl App {
                         style = style.bg(ACCENT_BG);
                     }
                     spans.push(Span::styled(gutter, Style::default().fg(ACCENT)));
-                    let room = inner.width.saturating_sub(8) as usize;
+                    let summary = row.summary.as_deref().unwrap_or("");
+                    let summary_w = if inner.width as usize >= 42 {
+                        summary.width().min(28)
+                    } else {
+                        0
+                    };
+                    let dirty_w = if row.dirty > 0 { 4 } else { 0 };
+                    let room = (inner.width as usize)
+                        .saturating_sub(4 + summary_w + dirty_w)
+                        .max(8);
                     spans.push(Span::styled(
                         truncate(&format!("{arrow} {} ({})", row.label, row.count), room),
                         style,
                     ));
+                    if summary_w > 0 {
+                        spans.push(Span::styled(
+                            format!(" {}", truncate(summary, summary_w)),
+                            Style::default().fg(DIM),
+                        ));
+                    }
                     if row.dirty > 0 {
                         spans.push(Span::styled(
                             format!("  *{}", row.dirty),
@@ -196,8 +221,26 @@ impl App {
                     }
                     spans.push(Span::styled(gutter, Style::default().fg(ACCENT)));
                     spans.push(Span::styled("  ", Style::default()));
-                    let room = inner.width.saturating_sub(4) as usize;
-                    spans.push(Span::styled(truncate(&row.label, room), style));
+                    let shape = truncate(&format!("[{}]", row.shape), 14);
+                    let shape_w = shape.width();
+                    let dtype_w = if inner.width as usize >= 34 {
+                        row.dtype.width()
+                    } else {
+                        0
+                    };
+                    let extra = 1 + if dtype_w > 0 { dtype_w + 1 } else { 0 };
+                    let name_room = (inner.width as usize)
+                        .saturating_sub(4 + shape_w + extra)
+                        .max(6);
+                    let mut text = format!(
+                        "{:<name_room$} {:>shape_w$}",
+                        truncate(&row.label, name_room),
+                        shape
+                    );
+                    if dtype_w > 0 {
+                        text.push_str(&format!(" {:<dtype_w$}", row.dtype));
+                    }
+                    spans.push(Span::styled(text, style));
                 }
             }
             lines.push(Line::from(spans));
@@ -215,6 +258,138 @@ impl App {
             return;
         }
         frame.render_widget(Paragraph::new(Text::from(lines)), inner);
+    }
+
+    fn render_layers_tab(&mut self, frame: &mut Frame, area: Rect) {
+        let tabs = Tab::names();
+        let chunks = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
+        TabBar {
+            tabs: &tabs,
+            active: self.tab.index(),
+        }
+        .render(chunks[0], frame.buffer_mut());
+        self.render_layers(frame, chunks[1]);
+    }
+
+    fn render_layers(&mut self, frame: &mut Frame, area: Rect) {
+        let block = self.detail_block(format!(
+            " layers · {} · {} blocks · {} params ",
+            self.index.arch,
+            self.arch.blocks.len(),
+            fmt_params(self.arch.total_params)
+        ));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.height < 2 || inner.width == 0 {
+            return;
+        }
+        let sections = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+        let cols = LayerColumns::new(inner.width as usize);
+        frame.render_widget(Paragraph::new(layer_header(&cols)), sections[0]);
+
+        let visible = sections[1].height as usize;
+        if visible > 0 {
+            if self.layers.cursor < self.layers.top {
+                self.layers.top = self.layers.cursor;
+            } else if self.layers.cursor >= self.layers.top + visible {
+                self.layers.top = self.layers.cursor + 1 - visible;
+            }
+            let max_top = self
+                .layers
+                .rows
+                .len()
+                .saturating_sub(visible.min(self.layers.rows.len()));
+            self.layers.top = self.layers.top.min(max_top);
+
+            let mut lines = Vec::new();
+            for (i, row) in self
+                .layers
+                .rows
+                .iter()
+                .enumerate()
+                .skip(self.layers.top)
+                .take(visible)
+            {
+                lines.push(layer_row_line(row, &cols, i == self.layers.cursor));
+            }
+            if lines.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "No layers were inferred.",
+                    Style::default().fg(DIM),
+                )));
+            }
+            frame.render_widget(Paragraph::new(Text::from(lines)), sections[1]);
+        }
+
+        let sort = match self.layers.sort {
+            SortBy::Index => "layer order",
+            SortBy::Params => "params desc",
+        };
+        let footer = format!(
+            " {} tensors · {} · o sort · Enter jump · j/k move ",
+            self.arch.total_tensors, sort
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate(&footer, inner.width as usize),
+                Style::default().fg(DIM),
+            ))),
+            sections[2],
+        );
+    }
+
+    fn render_graph_tab(&mut self, frame: &mut Frame, area: Rect) {
+        let tabs = Tab::names();
+        let chunks = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
+        TabBar {
+            tabs: &tabs,
+            active: self.tab.index(),
+        }
+        .render(chunks[0], frame.buffer_mut());
+        self.render_graph(frame, chunks[1]);
+    }
+
+    fn render_graph(&mut self, frame: &mut Frame, area: Rect) {
+        let block = self.detail_block(format!(
+            " graph · {} · {} blocks · {} params ",
+            self.index.arch,
+            self.arch.blocks.len(),
+            fmt_params(self.arch.total_params)
+        ));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.height < 3 || inner.width == 0 {
+            return;
+        }
+        let pipe_height = if self.graph.compact { 2 } else { 5 };
+        let sections = Layout::vertical([
+            Constraint::Length(pipe_height),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+        let pipeline = graph::pipeline_lines(&self.arch, &self.graph, sections[0].width as usize);
+        frame.render_widget(Paragraph::new(Text::from(pipeline)), sections[0]);
+
+        let detail = graph::detail_lines(&self.arch, &self.graph, sections[1].width as usize);
+        let visible = sections[1].height as usize;
+        let max_top = detail.len().saturating_sub(visible.min(detail.len()));
+        self.graph.top = self.graph.top.min(max_top);
+        let shown: Vec<Line> = detail
+            .into_iter()
+            .skip(self.graph.top)
+            .take(visible)
+            .collect();
+        frame.render_widget(Paragraph::new(Text::from(shown)), sections[1]);
+
+        let footer = graph::footer_lines(&self.arch, sections[2].width as usize);
+        frame.render_widget(Paragraph::new(Text::from(footer)), sections[2]);
     }
 
     fn detail_block(&self, title: String) -> Block<'static> {
@@ -236,6 +411,8 @@ impl App {
             Tab::Overview => self.render_overview(frame, chunks[1]),
             Tab::Heatmap => self.render_heatmap(frame, chunks[1]),
             Tab::Cells => self.render_cells(frame, chunks[1]),
+            Tab::Layers => self.render_layers(frame, chunks[1]),
+            Tab::Graph => self.render_graph(frame, chunks[1]),
             Tab::Help => self.render_help(frame, chunks[1]),
         }
     }
@@ -560,7 +737,7 @@ impl App {
 
     fn render_help_overlay(&self, frame: &mut Frame, area: Rect) {
         let width = area.width.saturating_sub(8).min(86);
-        let height = area.height.saturating_sub(4).min(26);
+        let height = area.height.saturating_sub(4).min(34);
         let x = area.x + (area.width.saturating_sub(width)) / 2;
         let y = area.y + (area.height.saturating_sub(height)) / 2;
         let popup = Rect::new(x, y, width, height);
@@ -673,6 +850,14 @@ impl App {
                 "arrows move · e edit value · ,/. page rows · [/ ] change tensor · ? help"
                     .to_string(),
             ),
+            Mode::Normal if self.tab == Tab::Layers => (
+                "layers ",
+                "j/k move · g/G first/last · o sort · Enter jump to tensor · ? help".to_string(),
+            ),
+            Mode::Normal if self.tab == Tab::Graph => (
+                "graph ",
+                "j/k focus · h compact · l full · +/- scroll · Enter jump · ? help".to_string(),
+            ),
             Mode::Normal => (
                 "press ",
                 "? help · : command · / find · e edit · s scale · z zero · u undo · S save · q quit"
@@ -701,6 +886,135 @@ impl App {
 fn inner_columns(width: u16) -> usize {
     // row-number column plus spacing and cell widths (11 characters each).
     width.saturating_sub(10) as usize / 12
+}
+
+struct LayerColumns {
+    index: usize,
+    label: usize,
+    kind: usize,
+    dims: usize,
+    heads: usize,
+    ffn: usize,
+    params: usize,
+    tensors: usize,
+}
+
+impl LayerColumns {
+    fn new(width: usize) -> Self {
+        let show_ffn = width >= 82;
+        let show_tensors = width >= 96;
+        let index = 3;
+        let kind = 9;
+        let dims = 13;
+        let heads = 6;
+        let params = 9;
+        let ffn = if show_ffn { 6 } else { 0 };
+        let tensors = if show_tensors { 8 } else { 0 };
+        let spaces = 7;
+        let fixed = index + kind + dims + heads + ffn + params + tensors + spaces;
+        let label = width.saturating_sub(fixed).max(10);
+        Self {
+            index,
+            label,
+            kind,
+            dims,
+            heads,
+            ffn,
+            params,
+            tensors,
+        }
+    }
+}
+
+fn layer_header(cols: &LayerColumns) -> Line<'static> {
+    let mut text = String::new();
+    text.push_str(&format!("{:>w$} ", "#", w = cols.index));
+    text.push_str(&format!("{:<w$} ", "block", w = cols.label));
+    text.push_str(&format!("{:<w$} ", "type", w = cols.kind));
+    text.push_str(&format!("{:<w$} ", "dims", w = cols.dims));
+    text.push_str(&format!("{:<w$} ", "heads", w = cols.heads));
+    if cols.ffn > 0 {
+        text.push_str(&format!("{:<w$} ", "ffn", w = cols.ffn));
+    }
+    text.push_str(&format!("{:>w$} ", "params", w = cols.params));
+    if cols.tensors > 0 {
+        text.push_str(&format!("{:>w$}", "tensors", w = cols.tensors));
+    }
+    Line::from(Span::styled(
+        text,
+        Style::default().fg(DIM).add_modifier(Modifier::BOLD),
+    ))
+}
+
+fn layer_row_line(row: &LayerRow, cols: &LayerColumns, cursor: bool) -> Line<'static> {
+    let base = if cursor {
+        Style::default().bg(ACCENT_BG).fg(Color::White)
+    } else {
+        Style::default().fg(Color::Rgb(210, 210, 220))
+    };
+    let mut spans = Vec::new();
+    spans.push(Span::styled(
+        format!("{:>w$} ", row.index_label, w = cols.index),
+        base,
+    ));
+    spans.push(Span::styled(
+        format!("{:<w$} ", truncate(&row.label, cols.label), w = cols.label),
+        base,
+    ));
+    spans.push(Span::styled(
+        format!(
+            "{:<w$} ",
+            truncate(&row.type_label, cols.kind),
+            w = cols.kind
+        ),
+        base.fg(type_color(&row.type_label)),
+    ));
+    spans.push(Span::styled(
+        format!("{:<w$} ", truncate(&row.dims, cols.dims), w = cols.dims),
+        base,
+    ));
+    spans.push(Span::styled(
+        format!("{:<w$} ", truncate(&row.heads, cols.heads), w = cols.heads),
+        base,
+    ));
+    if cols.ffn > 0 {
+        spans.push(Span::styled(
+            format!("{:<w$} ", truncate(&row.ffn, cols.ffn), w = cols.ffn),
+            base,
+        ));
+    }
+    spans.push(Span::styled(
+        format!("{:>w$} ", fmt_params(row.params), w = cols.params),
+        base,
+    ));
+    if cols.tensors > 0 {
+        spans.push(Span::styled(
+            format!("{:>w$} ", row.tensors, w = cols.tensors),
+            base,
+        ));
+    }
+    if row.dirty > 0 {
+        spans.push(Span::styled(
+            format!("*{}", row.dirty),
+            Style::default().fg(DIRTY).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(note) = &row.note {
+        spans.push(Span::styled(format!(" {note}"), Style::default().fg(DIM)));
+    }
+    Line::from(spans)
+}
+
+fn type_color(label: &str) -> Color {
+    match label {
+        "hybrid" => Color::Rgb(210, 160, 255),
+        "attention" => Color::Rgb(120, 190, 255),
+        "mamba" => Color::Rgb(150, 230, 170),
+        "moe" => Color::Rgb(255, 200, 90),
+        "embed" | "head" => ACCENT,
+        "norm" => DIM,
+        _ => Color::Rgb(190, 190, 200),
+    }
 }
 
 fn cell_coordinate(shape: &[usize], row: usize, col: usize) -> String {
@@ -770,9 +1084,29 @@ fn help_text() -> Text<'static> {
         key("Space, Enter", "expand/collapse group, select tensor"),
         key("h / l, ← / →", "collapse / expand"),
         key("[ / ]", "previous / next tensor"),
-        key("1 2 3 ?", "overview · heatmap · cells · help"),
-        key("+ / -", "page N-D heatmap slice"),
+        key(
+            "1 2 3 4 5 ?",
+            "overview · heatmap · cells · layers · graph · help",
+        ),
+        key(
+            "+ / -",
+            "page N-D heatmap slice, or scroll the graph detail",
+        ),
         key(", / .", "page the cell grid"),
+        head(""),
+        head("layers tab (4)"),
+        key("j / k, g / G", "move through the block table"),
+        key("o", "sort blocks by layer order or parameter count"),
+        key("Enter", "open that block's first tensor in the overview"),
+        head(""),
+        head("graph tab (5)"),
+        key(
+            "j / k, [ / ]",
+            "move focus between embed, blocks, norm and head",
+        ),
+        key("h / l", "compact or full pipeline boxes"),
+        key("+ / -", "scroll the focused block's dataflow"),
+        key("Enter", "open the focused node's first tensor"),
         head(""),
         head("prompt (Esc cancels, Tab completes)"),
         key("/", "filter tensors"),

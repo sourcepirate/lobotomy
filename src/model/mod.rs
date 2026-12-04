@@ -1,5 +1,6 @@
 //! Model index, natural ordering, tensor loading and a small LRU cache.
 
+pub mod arch;
 pub mod resolve;
 pub mod safetensors;
 pub mod stats;

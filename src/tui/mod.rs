@@ -1,5 +1,7 @@
 //! Application state, key handling and the event loop.
 
+pub mod graph;
+pub mod layers;
 pub mod render;
 pub mod tree;
 pub mod widgets;
@@ -13,10 +15,13 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::DefaultTerminal;
 
 use crate::edit::{EditOp, History};
+use crate::model::arch::{self, ArchGraph};
 use crate::model::stats::{compute_stats, flatten2d, Stats};
 use crate::model::{Meta, ModelIndex, TensorBuf, TensorStore};
 use crate::save::{default_save_dir, save_copy_with_progress, SaveReport};
 
+use graph::GraphView;
+use layers::LayersView;
 use tree::{RowKind, TreeView};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +29,8 @@ pub enum Tab {
     Overview,
     Heatmap,
     Cells,
+    Layers,
+    Graph,
     Help,
 }
 
@@ -33,11 +40,20 @@ impl Tab {
             Tab::Overview => 0,
             Tab::Heatmap => 1,
             Tab::Cells => 2,
-            Tab::Help => 3,
+            Tab::Layers => 3,
+            Tab::Graph => 4,
+            Tab::Help => 5,
         }
     }
-    pub fn names() -> [&'static str; 4] {
-        ["1 overview", "2 heatmap", "3 cells", "? help"]
+    pub fn names() -> [&'static str; 6] {
+        [
+            "1 overview",
+            "2 heatmap",
+            "3 cells",
+            "4 layers",
+            "5 graph",
+            "? help",
+        ]
     }
 }
 
@@ -65,10 +81,14 @@ enum SaveEvent {
 
 pub struct App {
     pub index: ModelIndex,
+    pub arch: ArchGraph,
     pub store: TensorStore,
     pub history: History,
     pub tree: TreeView,
+    pub layers: LayersView,
+    pub graph: GraphView,
     pub tab: Tab,
+    pub help_return: Tab,
     pub mode: Mode,
     pub selected: Option<String>,
     pub prompt: String,
@@ -96,12 +116,17 @@ pub struct App {
 
 impl App {
     pub fn new(index: ModelIndex) -> Self {
+        let arch = arch::build_arch(&index);
         let mut app = Self {
             index,
+            arch,
             store: TensorStore::new(CACHE_BUDGET),
             history: History::new(),
             tree: TreeView::new(),
+            layers: LayersView::new(),
+            graph: GraphView::new(),
             tab: Tab::Overview,
+            help_return: Tab::Overview,
             mode: Mode::Normal,
             selected: None,
             prompt: String::new(),
@@ -147,6 +172,12 @@ impl App {
             app.select(&name);
             app.rebuild(); // move the cursor onto the selection
         }
+        app.graph.focus = app
+            .arch
+            .pipeline()
+            .iter()
+            .position(|node| node.block.is_some())
+            .unwrap_or(0);
         app
     }
 
@@ -154,7 +185,8 @@ impl App {
         let previous_selection = self.selected.clone();
         let history = &self.history;
         self.tree
-            .rebuild(&self.index, &|name| history.is_dirty(name));
+            .rebuild(&self.index, &self.arch, &|name| history.is_dirty(name));
+        self.layers.rebuild(&self.arch, &self.history);
         // Keep the visible selection and the detail pane aligned after filtering.
         if let Some(sel) = &self.selected {
             if let Some(i) = self
@@ -896,9 +928,89 @@ impl App {
                 key.code,
                 KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')
             ) {
-                self.tab = Tab::Overview;
+                self.tab = self.help_return;
             }
             return;
+        }
+        if self.tab == Tab::Layers {
+            match key.code {
+                KeyCode::Char('j') | KeyCode::Down => {
+                    self.layers.move_by(1);
+                    return;
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.layers.move_by(-1);
+                    return;
+                }
+                KeyCode::Char('g') => {
+                    self.layers.to_start();
+                    return;
+                }
+                KeyCode::Char('G') => {
+                    self.layers.to_end();
+                    return;
+                }
+                KeyCode::Char('o') => {
+                    self.layers.toggle_sort();
+                    self.layers.rebuild(&self.arch, &self.history);
+                    return;
+                }
+                KeyCode::Enter => {
+                    self.activate_layer_row();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if self.tab == Tab::Graph {
+            let len = self.arch.pipeline().len();
+            match key.code {
+                KeyCode::Char('j') | KeyCode::Down => {
+                    self.graph.move_by(1, len);
+                    return;
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.graph.move_by(-1, len);
+                    return;
+                }
+                KeyCode::Char('[') => {
+                    self.graph.move_by(-1, len);
+                    return;
+                }
+                KeyCode::Char(']') => {
+                    self.graph.move_by(1, len);
+                    return;
+                }
+                KeyCode::Char('g') => {
+                    self.graph.to_start();
+                    return;
+                }
+                KeyCode::Char('G') => {
+                    self.graph.to_end(len);
+                    return;
+                }
+                KeyCode::Char('h') | KeyCode::Left => {
+                    self.graph.set_compact(true);
+                    return;
+                }
+                KeyCode::Char('l') | KeyCode::Right => {
+                    self.graph.set_compact(false);
+                    return;
+                }
+                KeyCode::Char('+') => {
+                    self.graph.scroll(1);
+                    return;
+                }
+                KeyCode::Char('-') => {
+                    self.graph.scroll(-1);
+                    return;
+                }
+                KeyCode::Enter => {
+                    self.activate_graph_focus();
+                    return;
+                }
+                _ => {}
+            }
         }
         match key.code {
             KeyCode::Char('q') if self.save_running => {
@@ -938,7 +1050,18 @@ impl App {
             KeyCode::Char('1') => self.tab = Tab::Overview,
             KeyCode::Char('2') => self.tab = Tab::Heatmap,
             KeyCode::Char('3') => self.tab = Tab::Cells,
-            KeyCode::Char('?') => self.tab = Tab::Help,
+            KeyCode::Char('4') => {
+                self.sync_layers_to_selection();
+                self.tab = Tab::Layers;
+            }
+            KeyCode::Char('5') => {
+                self.sync_graph_to_selection();
+                self.tab = Tab::Graph;
+            }
+            KeyCode::Char('?') => {
+                self.help_return = self.tab;
+                self.tab = Tab::Help;
+            }
             KeyCode::Char('+') => self.nudge_slice(Some("+")),
             KeyCode::Char('-') => self.nudge_slice(Some("-")),
             KeyCode::Char('.') => self.nudge_page(Some("+")),
@@ -1008,6 +1131,74 @@ impl App {
                 }
             }
         }
+    }
+
+    fn sync_layers_to_selection(&mut self) {
+        let Some(selected) = self.selected.clone() else {
+            return;
+        };
+        if let Some(i) = self
+            .layers
+            .rows
+            .iter()
+            .position(|row| row.first_tensor.as_deref() == Some(selected.as_str()))
+        {
+            self.layers.cursor = i;
+        }
+    }
+
+    fn sync_graph_to_selection(&mut self) {
+        let Some(selected) = self.selected.clone() else {
+            return;
+        };
+        if let Some(i) = self
+            .arch
+            .pipeline()
+            .iter()
+            .position(|node| node.tensor.as_deref() == Some(selected.as_str()))
+        {
+            self.graph.focus = i;
+        }
+    }
+
+    fn activate_layer_row(&mut self) {
+        let Some(row) = self.layers.current().cloned() else {
+            return;
+        };
+        let Some(name) = row.first_tensor else {
+            self.set_error("this layer row has no tensor to select".into());
+            return;
+        };
+        self.open_tensor(&name, row.block);
+    }
+
+    fn activate_graph_focus(&mut self) {
+        let nodes = self.arch.pipeline();
+        let Some(node) = nodes.get(self.graph.focus) else {
+            return;
+        };
+        let Some(name) = node.tensor.clone() else {
+            self.set_error("this graph node has no tensor to select".into());
+            return;
+        };
+        self.open_tensor(&name, node.block);
+    }
+
+    fn open_tensor(&mut self, name: &str, block: Option<usize>) {
+        self.tree.filter.clear();
+        if let Some(index) = block {
+            let group = self.arch.block(index).map(|b| b.group.clone());
+            if let Some(group) = group {
+                self.tree.collapsed.remove(&group);
+            }
+        } else if let Some((group, _)) =
+            crate::model::group_by_layer(std::slice::from_ref(&name.to_string())).first()
+        {
+            self.tree.collapsed.remove(group);
+        }
+        self.select(name);
+        self.rebuild();
+        self.tab = Tab::Overview;
     }
 
     fn activate(&mut self) {

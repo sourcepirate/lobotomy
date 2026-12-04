@@ -125,7 +125,7 @@ fn navigation_and_tabs() {
     let text = draw(&mut app);
     assert!(text.contains("navigate"));
     app.handle_key(key(KeyCode::Esc));
-    assert_eq!(app.tab, Tab::Overview);
+    assert_eq!(app.tab, Tab::Cells);
 }
 
 #[test]
@@ -458,4 +458,97 @@ fn save_runs_in_background_and_displays_completion() {
     wait_for_save(&mut app);
     assert!(app.message.starts_with("saved "));
     assert!(out.join("model.safetensors").exists());
+}
+
+#[test]
+fn layers_tab_shows_dimensions_and_params() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(fixture(tmp.path()));
+    app.handle_key(key(KeyCode::Char('4')));
+    assert_eq!(app.tab, Tab::Layers);
+    let text = draw(&mut app);
+    assert!(text.contains("layers"), "layers tab missing: {text}");
+    assert!(text.contains("dims"), "dims column missing: {text}");
+    assert!(text.contains("params"), "params column missing: {text}");
+    assert!(text.contains("model.layers.3"), "block row missing: {text}");
+    assert!(text.contains("mamba"), "block type missing: {text}");
+    assert!(
+        !text.contains('\u{FFFD}'),
+        "rendering produced replacement chars"
+    );
+}
+
+#[test]
+fn graph_tab_renders_pipeline_and_residuals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(fixture(tmp.path()));
+    app.handle_key(key(KeyCode::Char('5')));
+    assert_eq!(app.tab, Tab::Graph);
+    let text = draw(&mut app);
+    assert!(text.contains("graph"), "graph tab missing: {text}");
+    assert!(text.contains("B3"), "pipeline node missing: {text}");
+    assert!(text.contains("mamba"), "block detail missing: {text}");
+    assert!(text.contains("residual"), "residual marker missing: {text}");
+}
+
+#[test]
+fn layers_enter_jumps_to_a_tensor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(fixture(tmp.path()));
+    app.handle_key(key(KeyCode::Char('4')));
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.tab, Tab::Overview);
+    assert!(app.selected.is_some());
+    assert!(app.current_buf().is_some());
+}
+
+#[test]
+fn graph_focus_moves_between_blocks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(fixture(tmp.path()));
+    app.handle_key(key(KeyCode::Char('5')));
+    let before = app.graph.focus;
+    app.handle_key(key(KeyCode::Char('j')));
+    assert_ne!(app.graph.focus, before);
+}
+
+#[test]
+fn graph_compact_mode_still_renders_the_pipeline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(fixture(tmp.path()));
+    app.handle_key(key(KeyCode::Char('5')));
+    app.handle_key(key(KeyCode::Char('h')));
+    assert!(app.graph.compact);
+    let text = draw(&mut app);
+    assert!(text.contains("B3"), "compact pipeline missing: {text}");
+    assert!(text.contains("residual"), "detail missing: {text}");
+}
+
+#[test]
+fn help_returns_to_the_tab_it_was_opened_from() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(fixture(tmp.path()));
+    app.handle_key(key(KeyCode::Char('4')));
+    app.handle_key(key(KeyCode::Char('?')));
+    assert_eq!(app.tab, Tab::Help);
+    app.handle_key(key(KeyCode::Esc));
+    assert_eq!(app.tab, Tab::Layers);
+}
+
+#[test]
+fn layers_and_graph_render_at_eighty_columns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(fixture(tmp.path()));
+    app.handle_key(key(KeyCode::Char('4')));
+    let layers = draw_at(&mut app, 80, 24);
+    assert!(
+        layers.contains("dims"),
+        "layers table missing dims: {layers}"
+    );
+    assert!(!layers.contains('\u{FFFD}'));
+    app.handle_key(key(KeyCode::Char('5')));
+    let graph = draw_at(&mut app, 80, 24);
+    assert!(graph.contains("B3"), "graph pipeline missing: {graph}");
+    assert!(graph.contains("residual"), "graph detail missing: {graph}");
+    assert!(!graph.contains('\u{FFFD}'));
 }
