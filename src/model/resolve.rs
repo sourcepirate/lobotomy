@@ -371,25 +371,52 @@ impl Progress {
     }
 }
 
-fn progress_line(snapshot: ProgressSnapshot, rate: f64, bar_width: usize) -> String {
-    let files = format!("{}/{} files", snapshot.finished, snapshot.files);
-    let rate = format!("{}/s", human_bytes(rate.max(0.0) as u64));
+const MAX_PROGRESS_WIDTH: usize = 72;
+const MIN_BAR_WIDTH: usize = 4;
+const MAX_BAR_WIDTH: usize = 32;
+
+fn render_bar(fraction: f64, width: usize) -> String {
+    let filled = ((fraction * width as f64).round() as usize).min(width);
+    format!("{}{}", "#".repeat(filled), "-".repeat(width - filled))
+}
+
+/// Build one progress line no wider than `max_width` columns.
+///
+/// The bar is pure ASCII so terminals that render Unicode block glyphs as
+/// double-width cannot make the line wrap, and trailing fields are dropped on
+/// narrow terminals instead of letting the line wrap onto another row (a
+/// wrapped line breaks `\r`-based redrawing and leaves a trail of rows).
+fn progress_line(snapshot: ProgressSnapshot, rate: f64, max_width: usize) -> String {
+    let rate_text = format!("{}/s", human_bytes(rate.max(0.0) as u64));
+    let files_text = format!("{}/{} files", snapshot.finished, snapshot.files);
     if snapshot.total == 0 {
-        return format!(
-            "  downloading… {}  {rate}  ({files})",
+        let full = format!(
+            "  downloading… {}  {rate_text}  ({files_text})",
             human_bytes(snapshot.done)
         );
+        if full.chars().count() <= max_width {
+            return full;
+        }
+        return format!("  downloading… {}  {rate_text}", human_bytes(snapshot.done));
     }
     let done = snapshot.done.min(snapshot.total);
     let fraction = done as f64 / snapshot.total as f64;
-    let filled = ((fraction * bar_width as f64).round() as usize).min(bar_width);
-    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(bar_width - filled));
     let percent = (fraction * 100.0).round() as u64;
-    format!(
-        "  [{bar}] {percent:>3}%  {} / {}  {rate}  ({files})",
-        human_bytes(done),
-        human_bytes(snapshot.total),
-    )
+    let amounts = format!("{} / {}", human_bytes(done), human_bytes(snapshot.total));
+    let suffixes = [
+        format!(" {percent:>3}%  {amounts}  {rate_text}  ({files_text})"),
+        format!(" {percent:>3}%  {amounts}  {rate_text}"),
+        format!(" {percent:>3}%  {amounts}"),
+        format!(" {percent:>3}%"),
+    ];
+    let suffix = suffixes
+        .iter()
+        .find(|suffix| 4 + MIN_BAR_WIDTH + suffix.chars().count() <= max_width)
+        .unwrap_or(&suffixes[suffixes.len() - 1]);
+    let bar_width = max_width
+        .saturating_sub(4 + suffix.chars().count())
+        .clamp(MIN_BAR_WIDTH, MAX_BAR_WIDTH);
+    format!("  [{}]{suffix}", render_bar(fraction, bar_width))
 }
 
 fn draw_progress(
@@ -400,22 +427,18 @@ fn draw_progress(
     finish: bool,
 ) -> std::io::Result<()> {
     let snapshot = progress.snapshot();
-    let line = if tty {
-        let width = crossterm::terminal::size()
+    let max_width = if tty {
+        // Keep a column of slack and a conservative ceiling so a slightly
+        // mis-reported terminal size (or a sidebar) cannot force a wrap.
+        crossterm::terminal::size()
             .map(|(cols, _)| cols as usize)
-            .unwrap_or(80);
-        let estimated_total = human_bytes(snapshot.total.max(snapshot.done));
-        let stats = format!(
-            "] 100%  {estimated_total} / {estimated_total}  {}/s  ({}/{} files)",
-            human_bytes(rate.max(0.0) as u64),
-            snapshot.files,
-            snapshot.files,
-        );
-        let bar_width = width.saturating_sub(stats.chars().count() + 4).clamp(6, 48);
-        progress_line(snapshot, rate, bar_width)
+            .unwrap_or(80)
+            .saturating_sub(1)
+            .min(MAX_PROGRESS_WIDTH)
     } else {
-        progress_line(snapshot, rate, 24)
+        MAX_PROGRESS_WIDTH
     };
+    let line = progress_line(snapshot, rate, max_width);
     if tty {
         if finish {
             write!(out, "\r{line}\x1b[K\n")?;
@@ -1648,5 +1671,32 @@ mod tests {
         assert!(requests
             .iter()
             .any(|request| request.range.is_none() && request.status == 200));
+    }
+
+    #[test]
+    fn progress_line_never_exceeds_width_and_is_ascii() {
+        let snapshot = ProgressSnapshot {
+            done: 123 * 1024 * 1024,
+            total: 949 * 1024 * 1024,
+            finished: 2,
+            files: 5,
+        };
+        for width in [20usize, 24, 30, 40, 60, 72, 100] {
+            let line = progress_line(snapshot, 10.5 * 1024.0 * 1024.0, width);
+            assert!(
+                line.chars().count() <= width,
+                "width {width}: {line:?} is {} chars",
+                line.chars().count()
+            );
+            assert!(line.is_ascii(), "non-ASCII progress glyph in {line:?}");
+        }
+        let unknown = ProgressSnapshot {
+            done: 1024,
+            total: 0,
+            finished: 0,
+            files: 1,
+        };
+        let line = progress_line(unknown, 0.0, 72);
+        assert!(line.chars().count() <= 72);
     }
 }
