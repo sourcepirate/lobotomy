@@ -32,10 +32,14 @@ target/release/lobotomy Qwen/Qwen2.5-0.5B --revision main
 target/release/lobotomy Qwen/Qwen2.5-0.5B --offline     # cache only
 ```
 
-Downloads stream to a hidden `.part` file with progress, retry transient
-network errors, and resume with an HTTP `Range` request if a previous
-download was interrupted. Large shards are never buffered in memory. Set
-`HF_TOKEN` for gated repositories.
+Missing files are fetched in parallel over up to 8 connections, and files
+larger than 64 MiB are split into 64 MiB byte-range chunks so even a
+single-file model downloads concurrently. Transfers write into hidden `.part`
+files, show an in-place progress bar on a terminal, retry transient network
+errors, and resume from completed chunks (or an HTTP `Range` request for a
+partially downloaded whole file) if a previous download was interrupted.
+Large shards are never buffered in memory. Set `HF_TOKEN` for gated
+repositories.
 
 Visual check without a terminal:
 
